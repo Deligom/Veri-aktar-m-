@@ -10,7 +10,8 @@ Uygulamanın içinde bir tarayıcı var. Siteye giriyorsun, videoyu oynatıyorsu
 - Sayfadaki videoları otomatik yakalama (`<video>` etiketleri, og:video, ağ istekleri, iframe'ler)
 - Doğrudan dosyalar (MP4, MOV, WEBM…) ve **HLS akışları (m3u8)**. Akışlar otomatik olarak MP4'e çevrilir
 - Ekran kapalıyken de devam eden arka plan indirmesi
-- İndirilenleri **Fotoğraflar'a otomatik kaydetme** (kapatılabilir)
+- İndirilenleri **Fotoğraflar'a otomatik kaydetme** (kapatılabilir). Fotoğraflar videoyu kabul etmezse uygun biçime
+  çevrilip yeniden denenir; yine olmazsa sebebi videonun altında yazar
 - Uygulama içi oynatıcı, paylaşma, silme
 - Dosyalar uygulamasında görünür: *Dosyalar → iPhone'umda → İndir*
 - Panodaki bağlantıyı tek dokunuşla açma ("Yapıştır" düğmesi)

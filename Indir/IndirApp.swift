@@ -57,6 +57,7 @@ struct IndirApp: App {
                     lock.lockIfNeeded()
                 case .active:
                     lock.autoUnlock()
+                    downloads.resumePhotos()
                 default:
                     browser.saveSession()
                 }

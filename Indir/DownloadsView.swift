@@ -140,6 +140,17 @@ struct DownloadRow: View {
             }
             .font(.caption)
             .foregroundColor(.secondary)
+            if let work = downloads.photoWork[item.id] {
+                if let p = work.progress { ProgressView(value: p).tint(Theme.accent) }
+                Text(work.progress.map { "\(work.text) · %\(Int($0 * 100))" } ?? work.text)
+                    .font(.caption)
+                    .foregroundColor(Theme.accent)
+            } else if let reason = item.photoError {
+                Text("Fotoğraflar'a kaydedilemedi: \(reason)")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .lineLimit(4)
+            }
         case .failed:
             Text(item.errorMessage ?? "Başarısız")
                 .font(.caption)

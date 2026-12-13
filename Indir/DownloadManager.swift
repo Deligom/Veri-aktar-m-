@@ -13,6 +13,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     @Published private(set) var items: [DownloadItem] = []
     @Published var message: String?
+    @Published private(set) var photoWork: [UUID: PhotoWork] = [:]
 
     var backgroundCompletionHandlers: [String: () -> Void] = [:]
 
@@ -25,6 +26,10 @@ final class DownloadManager: NSObject, ObservableObject {
     private var lastTick: [UUID: Date] = [:]
     private var reservedNames = Set<String>()
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var photoQueue: [(UUID, Bool)] = []
+    private var photoJob: Task<Void, Never>?
+    private var photoJobID: UUID?
+    private var photoWaiting = Set<UUID>()
 
     static var documents: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -92,6 +97,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func delete(_ id: UUID) {
+        cancelPhoto(id)
         tasks[id]?.cancel()
         tasks[id] = nil
         jobs[id]?.cancel()
@@ -130,32 +136,165 @@ final class DownloadManager: NSObject, ObservableObject {
         if items.count != before { save() }
     }
 
+    // MARK: - Fotoğraflar'a kaydetme
+
+    private static let audioExtensions = ["mp3", "m4a", "aac", "wav"]
+
+    /// Videoyu Fotoğraflar'a kaydeder. Fotoğraflar reddederse video uygun biçime çevrilip yeniden denenir.
+    /// Çevirme ağır iş olduğu için videolar sırayla işlenir.
     func saveToPhotos(_ id: UUID, announce: Bool) {
-        guard let item = item(id), let url = fileURL(item) else { return }
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            guard status == .authorized || status == .limited else {
-                DispatchQueue.main.async {
-                    self.message = "Fotoğraflar izni yok. Ayarlar > Indir > Fotoğraflar bölümünden izin verin."
-                }
-                return
-            }
-            PHPhotoLibrary.shared().performChanges({
-                _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
-            }) { ok, _ in
-                DispatchQueue.main.async {
-                    if ok {
-                        self.update(id) { $0.savedToPhotos = true }
-                        self.save()
-                        if UserDefaults.standard.bool(forKey: "deleteAfterSave") {
-                            self.delete(id)
+        guard let item = item(id), item.state == .done, let url = fileURL(item), photoWork[id] == nil else { return }
+        if Self.audioExtensions.contains(url.pathExtension.lowercased()) {
+            if announce { message = "Bu bir ses dosyası; Fotoğraflar yalnızca video ve fotoğraf saklar." }
+            return
+        }
+        photoWaiting.remove(id)
+        update(id) { $0.photoError = nil }
+        photoWork[id] = PhotoWork(text: "Fotoğraflar'a kaydediliyor…")
+        photoQueue.append((id, announce))
+        nextPhoto()
+    }
+
+    /// Uygulama öne gelince: ekran kapalıyken kaydedilemeyenler ve daha önce kaydedilmemiş videolar yeniden denenir.
+    func resumePhotos() {
+        let auto = Self.autoSave
+        for item in items where item.state == .done && !item.savedToPhotos {
+            if photoWaiting.contains(item.id) || (auto && item.photoError == nil) { saveToPhotos(item.id, announce: false) }
+        }
+    }
+
+    private static var autoSave: Bool { UserDefaults.standard.object(forKey: "autoSavePhotos") as? Bool ?? true }
+
+    private enum PhotoOutcome {
+        case saved
+        case waiting            // uygulama arka planda: açılınca yeniden
+        case cancelled
+        case failed(String)
+    }
+
+    private func nextPhoto() {
+        guard photoJob == nil, !photoQueue.isEmpty else { return }
+        let (id, announce) = photoQueue.removeFirst()
+        guard let item = item(id), let url = fileURL(item) else {
+            photoWork[id] = nil
+            nextPhoto()
+            return
+        }
+        photoJobID = id
+        photoJob = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.putInPhotos(id, url)
+            self.photoWork[id] = nil
+            self.photoJob = nil
+            self.photoJobID = nil
+            self.finishPhoto(id, outcome, announce: announce)
+            self.refreshActivity()
+            self.nextPhoto()
+        }
+        refreshActivity()
+    }
+
+    @MainActor private func finishPhoto(_ id: UUID, _ outcome: PhotoOutcome, announce: Bool) {
+        guard let item = item(id) else { return }
+        switch outcome {
+        case .saved:
+            update(id) { $0.savedToPhotos = true; $0.photoError = nil }
+            save()
+            if UserDefaults.standard.bool(forKey: "deleteAfterSave") { delete(id) }
+            if announce { message = "Fotoğraflar'a kaydedildi" }
+        case .waiting:
+            photoWaiting.insert(id)
+        case .cancelled:
+            break
+        case .failed(let reason):
+            update(id) { $0.photoError = reason }
+            save()
+            message = "“\(item.title)” Fotoğraflar'a kaydedilemedi.\n\nSebep: \(reason)\n\nVideo duruyor, buradan izleyebilirsiniz."
+        }
+    }
+
+    @MainActor private func putInPhotos(_ id: UUID, _ url: URL) async -> PhotoOutcome {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            return .failed("Fotoğraflar izni yok. Ayarlar > Indir > Fotoğraflar bölümünden izin verin.")
+        }
+        var firstError: NSError
+        do { try await Self.addToPhotos(url); return .saved } catch { firstError = error as NSError }
+        if let known = Self.knownPhotoError(firstError) { return .failed(known) }
+        // Ekran kapalıyken Fotoğraflar yeni video kabul etmeyebiliyor: biçimden şüphelenmeden önce açılınca yeniden denenir.
+        guard UIApplication.shared.applicationState == .active else { return .waiting }
+
+        let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        let free = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? .max
+        if free < size * 5 / 2 + 200_000_000 {
+            return .failed("Videoyu çevirmek için telefonda yeterli yer yok (en az \(ByteCountFormatter.string(fromByteCount: size * 5 / 2 + 200_000_000, countStyle: .file)) boş olmalı).")
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("photo-\(id.uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let out = dir.appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".mp4")
+        let retagged = dir.appendingPathComponent("etiket.mp4")
+
+        photoWork[id] = PhotoWork(text: "Fotoğraflar kabul etmedi, uygun biçime çevriliyor…")
+        var source = url
+        var reason = ""
+        for step in 0..<3 {
+            if Task.isCancelled { return .cancelled }
+            do {
+                switch step {
+                case 0:
+                    guard try await Task.detached(operation: { try PhotoConverter.retag(url, to: retagged) }).value else { continue }
+                    source = retagged
+                    try await Self.addToPhotos(retagged)
+                case 1:
+                    try await PhotoConverter.repack(source, to: out)
+                    try await Self.addToPhotos(out)
+                default:
+                    photoWork[id] = PhotoWork(text: "Fotoğraflar için yeniden kodlanıyor, uygulama açık kalsın", progress: 0)
+                    try await PhotoConverter.reencode(source, to: out) { p in
+                        DispatchQueue.main.async {
+                            if self.photoWork[id]?.progress != nil { self.photoWork[id]?.progress = p }
                         }
-                        if announce { self.message = "Fotoğraflar'a kaydedildi" }
-                    } else if announce {
-                        self.message = "Bu video Fotoğraflar'a kaydedilemedi (biçim desteklenmiyor olabilir). Dosyalar uygulamasında Indir klasöründen erişebilirsiniz."
                     }
+                    photoWork[id] = PhotoWork(text: "Fotoğraflar'a kaydediliyor…")
+                    try await Self.addToPhotos(out)
                 }
+                return .saved
+            } catch is CancellationError {
+                return .cancelled
+            } catch {
+                if case PhotoConverter.Failure.interrupted = error { return .waiting }
+                if UIApplication.shared.applicationState != .active { return .waiting }
+                if let known = Self.knownPhotoError(error as NSError) { return .failed(known) }
+                reason = error.localizedDescription
             }
         }
+        let format = await PhotoConverter.format(of: source)
+        return .failed("Video \(format) biçiminde ve çevrilemedi: \(reason). Fotoğraflar'ın hatası: \(firstError.code). Listede başka bir kalite ya da MP4 seçeneği varsa onu indirmeyi deneyin.")
+    }
+
+    private static func addToPhotos(_ url: URL) async throws {
+        try await PHPhotoLibrary.shared().performChanges {
+            _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+        }
+    }
+
+    /// Biçimle ilgisi olmayan, çevirmenin çözemeyeceği hatalar.
+    private static func knownPhotoError(_ error: NSError) -> String? {
+        guard error.domain == PHPhotosErrorDomain else { return nil }
+        switch error.code {
+        case 3305: return "Telefonda yer kalmamış."
+        case 3310, 3311: return "Fotoğraflar izni yok. Ayarlar > Indir > Fotoğraflar bölümünden izin verin."
+        default: return nil
+        }
+    }
+
+    private func cancelPhoto(_ id: UUID) {
+        photoQueue.removeAll { $0.0 == id }
+        photoWaiting.remove(id)
+        photoWork[id] = nil
+        if photoJobID == id { photoJob?.cancel() }
     }
 
     // MARK: - İç işleyiş
@@ -199,11 +338,7 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         save()
         refreshActivity()
-        let auto = UserDefaults.standard.object(forKey: "autoSavePhotos") as? Bool ?? true
-        if auto, let item = item(id), let url = fileURL(item),
-           ["mp4", "mov", "m4v"].contains(url.pathExtension.lowercased()) {
-            saveToPhotos(id, announce: false)
-        }
+        if Self.autoSave { saveToPhotos(id, announce: false) }
     }
 
     private func shouldTick(_ id: UUID) -> Bool {
@@ -290,7 +425,8 @@ final class DownloadManager: NSObject, ObservableObject {
     private func cleanTemporary() {
         let tmp = FileManager.default.temporaryDirectory
         if let list = try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
-            for u in list where u.lastPathComponent.hasPrefix("hls-") && jobs.isEmpty {
+            for u in list where (u.lastPathComponent.hasPrefix("hls-") && jobs.isEmpty)
+                || (u.lastPathComponent.hasPrefix("photo-") && photoJob == nil) {
                 try? FileManager.default.removeItem(at: u)
             }
         }
@@ -298,7 +434,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     /// Akış indirilirken ekranın kilitlenmesini engeller; uygulama arka plana geçerse kısa süre daha çalışır.
     private func refreshActivity() {
-        let active = !jobs.isEmpty
+        let active = !jobs.isEmpty || photoJob != nil
         UIApplication.shared.isIdleTimerDisabled = active
         if active, backgroundTask == .invalid {
             backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "indir.hls") { [weak self] in

@@ -79,6 +79,13 @@ struct DownloadItem: Codable, Identifiable, Equatable {
     var errorMessage: String?
     var createdAt = Date()
     var savedToPhotos = false
+    var photoError: String?   // Fotoğraflar'a kaydedilemediyse sebebi
+}
+
+/// Fotoğraflar'a kaydedilirken satırda görünen durum (uygulama kapanınca unutulur).
+struct PhotoWork: Equatable {
+    var text: String
+    var progress: Double?
 }
 
 extension Notification.Name {
